@@ -305,6 +305,31 @@ class TestWer(unittest.TestCase):
         self.assertEqual(werpy.wers(reference, hypothesis), [0.0])
         self.assertEqual(calculations_wer_only(reference, hypothesis), (0.0, 0.0, 4.0))
 
+    def test_wer_matching_token_ends(self):
+        """Removing matching ends must not change the full-reference denominator."""
+        pairs = [
+            # A repeated token borders an edit; the remaining words still need alignment.
+            ("we go go by rail home", "we go by fast rail home", 2),
+            # A middle insertion/deletion can leave either side of the matrix empty.
+            ("go home", "go straight home", 1),
+            ("go straight home", "go home", 1),
+            # Only a prefix or a suffix matches, or all tokens but not the whitespace.
+            ("we go east", "we go west", 1),
+            ("we go home", "they go home", 1),
+            ("café du matin", "café\tdu  matin", 0),
+            # No common ends: every token must be considered.
+            ("turn left now", "head right", 3),
+        ]
+        refs = [ref for ref, _, _ in pairs]
+        hyps = [hyp for _, hyp, _ in pairs]
+        scores = [edits / len(ref.split()) for ref, _, edits in pairs]
+        for (ref, hyp, _), score in zip(pairs, scores):
+            with self.subTest(reference=ref, hypothesis=hyp):
+                self.assertEqual(wer(ref, hyp), score)
+        self.assertEqual(werpy.wers(refs, hyps), scores)
+        expected_corpus = sum(edits for _, _, edits in pairs) / sum(len(ref.split()) for ref in refs)
+        self.assertEqual(wer(refs, hyps), expected_corpus)
+
     def test_werpy_public_surface(self):
         """
         Test that the names exported by the werpy package are exactly the documented public functions, that
