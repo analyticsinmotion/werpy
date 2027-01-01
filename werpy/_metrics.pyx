@@ -696,6 +696,67 @@ cpdef object metrics_fast(object reference, object hypothesis):
     return calculations_fast(reference, hypothesis)
 
 
+cdef inline int _wer_distance(
+    PyObject** ref_tok,
+    PyObject** hyp_tok,
+    Py_ssize_t m,
+    Py_ssize_t n,
+    int32_t* prev,
+    int32_t* curr,
+) noexcept:
+    """Unit-cost edit distance on canonical tokens, without an alignment."""
+    cdef Py_ssize_t i, j
+    cdef int cost, del_cost, ins_cost, sub_cost, best
+    cdef int left, diag, up
+    cdef int32_t* tmp
+
+    # Matching ends do not change unit-cost edit distance. Only the middle
+    # needs a matrix; the caller still normalizes by the full reference length.
+    while m and n and ref_tok[0] == hyp_tok[0]:
+        ref_tok += 1
+        hyp_tok += 1
+        m -= 1
+        n -= 1
+    while m and n and ref_tok[m - 1] == hyp_tok[n - 1]:
+        m -= 1
+        n -= 1
+    if not m:
+        return <int>n
+    if not n:
+        return <int>m
+
+    for j in range(n + 1):
+        prev[j] = <int32_t>j
+
+    for i in range(1, m + 1):
+        curr[0] = <int32_t>i
+        left = <int>i
+        diag = prev[0]
+        for j in range(1, n + 1):
+            cost = 0 if ref_tok[i - 1] == hyp_tok[j - 1] else 1
+
+            up = prev[j]
+            del_cost = up + 1
+            ins_cost = left + 1
+            sub_cost = diag + cost
+
+            best = del_cost
+            if ins_cost < best:
+                best = ins_cost
+            if sub_cost < best:
+                best = sub_cost
+
+            curr[j] = best
+            left = best
+            diag = up
+
+        tmp = prev
+        prev = curr
+        curr = tmp
+
+    return prev[n]
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 cpdef object calculations_wer_only(object reference, object hypothesis):
@@ -714,9 +775,7 @@ cpdef object calculations_wer_only(object reference, object hypothesis):
     cdef Py_ssize_t m = len(reference_word)
     cdef Py_ssize_t n
 
-    cdef Py_ssize_t i, j
-    cdef int cost, del_cost, ins_cost, sub_cost, best, ld
-    cdef int left, diag, up
+    cdef int ld
     cdef double wer
 
     # Canonical token pointers, reference tokens first, hypothesis tokens after them
@@ -725,9 +784,6 @@ cpdef object calculations_wer_only(object reference, object hypothesis):
 
     # Two rows of the dynamic programme in one buffer, swapped by pointer after each row
     cdef int32_t* rows
-    cdef int32_t* prev
-    cdef int32_t* curr
-    cdef int32_t* tmp
 
     # An identical pair has no edits, so the token mapping and the dynamic
     # programme are skipped. Only the reference word count is needed.
@@ -745,42 +801,9 @@ cpdef object calculations_wer_only(object reference, object hypothesis):
         PyMem_Free(rows)  # pragma: no cover - only an allocator failure reaches this line
         raise MemoryError()  # pragma: no cover - only an allocator failure reaches this line
     hyp_tok = ref_tok + m
-    prev = rows
-    curr = rows + n + 1
-
-    for j in range(n + 1):
-        prev[j] = <int32_t>j
-
     try:
         _canonical_tokens(reference_word, hypothesis_word, ref_tok, hyp_tok)
-
-        for i in range(1, m + 1):
-            curr[0] = <int32_t>i
-            left = <int>i
-            diag = prev[0]
-            for j in range(1, n + 1):
-                cost = 0 if ref_tok[i - 1] == hyp_tok[j - 1] else 1
-
-                up = prev[j]
-                del_cost = up + 1
-                ins_cost = left + 1
-                sub_cost = diag + cost
-
-                best = del_cost
-                if ins_cost < best:
-                    best = ins_cost
-                if sub_cost < best:
-                    best = sub_cost
-
-                curr[j] = best
-                left = best
-                diag = up
-
-            tmp = prev
-            prev = curr
-            curr = tmp
-
-        ld = prev[n]
+        ld = _wer_distance(ref_tok, hyp_tok, m, n, rows, rows + n + 1)
     finally:
         PyMem_Free(ref_tok)
         PyMem_Free(rows)
@@ -860,12 +883,7 @@ cdef inline int _calculations_wer_only_reuse_ptr(
     cdef Py_ssize_t m = len(reference_word)
     cdef Py_ssize_t n
 
-    cdef Py_ssize_t i, j
-    cdef int cost, del_cost, ins_cost, sub_cost, best, ld
-    cdef int left, diag, up
-    cdef int32_t* prev
-    cdef int32_t* curr
-    cdef int32_t* tmp
+    cdef int ld
 
     # Canonical token pointers, reference tokens first, hypothesis tokens after them
     cdef PyObject** ref_tok
@@ -883,45 +901,11 @@ cdef inline int _calculations_wer_only_reuse_ptr(
     n = len(hypothesis_word)
 
     _ensure_batch_buffers(buf, n + 1, m + n)
-    prev = buf.prev
-    curr = buf.curr
     ref_tok = buf.tok
     hyp_tok = ref_tok + m
 
-    # Initialize base row: prev[j] = j for j=0..n
-    for j in range(n + 1):
-        prev[j] = <int32_t>j
-
     _canonical_tokens(reference_word, hypothesis_word, ref_tok, hyp_tok)
-
-    for i in range(1, m + 1):
-        curr[0] = <int32_t>i
-        left = <int>i
-        diag = prev[0]
-        for j in range(1, n + 1):
-            cost = 0 if ref_tok[i - 1] == hyp_tok[j - 1] else 1
-
-            up = prev[j]
-            del_cost = up + 1
-            ins_cost = left + 1
-            sub_cost = diag + cost
-
-            best = del_cost
-            if ins_cost < best:
-                best = ins_cost
-            if sub_cost < best:
-                best = sub_cost
-
-            curr[j] = best
-            left = best
-            diag = up
-
-        # Swap prev and curr pointers (zero-cost operation)
-        tmp = prev
-        prev = curr
-        curr = tmp
-
-    ld = prev[n]
+    ld = _wer_distance(ref_tok, hyp_tok, m, n, buf.prev, buf.curr)
     out3[0] = (<double>ld) / m if m > 0 else 0.0
     out3[1] = <double>ld
     out3[2] = <double>m
